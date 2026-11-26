@@ -1,0 +1,455 @@
+"""Causal DAG analyzer: lineage explanation, stale detection, impact & replay."""
+
+from __future__ import annotations
+
+import heapq
+from collections import deque
+from pathlib import Path
+
+from whyfile.db import ProvenanceDB
+from whyfile.models import (
+    ArtifactRecord,
+    ArtifactStatus,
+    FileFingerprint,
+    ImpactEntry,
+    ImpactReport,
+    LineageNode,
+    OutputVerification,
+    ReplayPlan,
+    ReplayResult,
+    ReplayStep,
+    ReplayStepResult,
+    RunRecord,
+    StaleArtifact,
+    StaleReport,
+)
+from whyfile.scanner import fingerprint_file, normalize_rel_path
+from whyfile.tracker import run_tracked
+
+
+class _LiveFileCache:
+    """Memoizes live disk SHA-256 lookups across a single analysis pass."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._cache: dict[str, FileFingerprint | None] = {}
+
+    def get(self, rel_path: str) -> FileFingerprint | None:
+        if rel_path not in self._cache:
+            self._cache[rel_path] = fingerprint_file(self._root, self._root / rel_path)
+        return self._cache[rel_path]
+
+
+def _dedupe_preserve(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _build_lineage(
+    db: ProvenanceDB,
+    cache: _LiveFileCache,
+    rel_path: str,
+    *,
+    expected_sha: str | None = None,
+    ancestors: frozenset[str] = frozenset(),
+) -> LineageNode:
+    live = cache.get(rel_path)
+    current_sha = live.sha256 if live is not None else None
+    current_size = live.size_bytes if live is not None else None
+
+    drifted = False
+    if expected_sha is not None:
+        drifted = current_sha is None or current_sha != expected_sha
+
+    if rel_path in ancestors:
+        return LineageNode(
+            rel_path=rel_path,
+            status=ArtifactStatus.MISSING if current_sha is None else ArtifactStatus.SOURCE,
+            current_sha256=current_sha,
+            current_size_bytes=current_size,
+            recorded_sha256=expected_sha,
+            recorded_size_bytes=None,
+            expected_by_consumer_sha256=expected_sha,
+            drifted_from_consumer=drifted,
+            cycle_detected=True,
+            reasons=["cycle detected in provenance graph"],
+        )
+
+    producing = db.get_latest_producing_run(rel_path)
+    if producing is None:
+        reasons: list[str] = []
+        root_causes: list[str] = []
+        if current_sha is None:
+            status = ArtifactStatus.MISSING
+            reasons.append(f"source file missing on disk: {rel_path}")
+            root_causes.append(rel_path)
+        elif expected_sha is not None and current_sha != expected_sha:
+            status = ArtifactStatus.MODIFIED_OUTSIDE
+            reasons.append(
+                f"source file modified since consumed ({expected_sha[:10]} -> {current_sha[:10]})"
+            )
+            root_causes.append(rel_path)
+        else:
+            status = ArtifactStatus.SOURCE
+
+        return LineageNode(
+            rel_path=rel_path,
+            status=status,
+            current_sha256=current_sha,
+            current_size_bytes=current_size,
+            recorded_sha256=expected_sha,
+            recorded_size_bytes=None,
+            expected_by_consumer_sha256=expected_sha,
+            drifted_from_consumer=drifted,
+            producing_run=None,
+            inputs=[],
+            root_causes=root_causes,
+            reasons=reasons,
+        )
+
+    run, recorded_out = producing
+    run_inputs = db.get_run_inputs(run.id)
+    next_ancestors = ancestors | {rel_path}
+
+    children: list[LineageNode] = []
+    upstream_causes: list[str] = []
+    upstream_reasons: list[str] = []
+    has_stale_upstream = False
+
+    for inp in run_inputs:
+        child = _build_lineage(
+            db,
+            cache,
+            inp.rel_path,
+            expected_sha=inp.sha256,
+            ancestors=next_ancestors,
+        )
+        children.append(child)
+
+        if child.status == ArtifactStatus.MISSING:
+            has_stale_upstream = True
+            upstream_causes.extend(child.root_causes or [child.rel_path])
+            upstream_reasons.append(f"input '{child.rel_path}' is missing")
+        elif child.status == ArtifactStatus.MODIFIED_OUTSIDE:
+            has_stale_upstream = True
+            upstream_causes.extend(child.root_causes or [child.rel_path])
+            upstream_reasons.append(f"input '{child.rel_path}' was modified")
+        elif child.status == ArtifactStatus.STALE:
+            has_stale_upstream = True
+            upstream_causes.extend(child.root_causes or [child.rel_path])
+            upstream_reasons.append(f"upstream input '{child.rel_path}' is stale")
+        elif child.drifted_from_consumer:
+            # Child itself was regenerated by a newer run (so child is FRESH),
+            # but this node was built from an older version of child!
+            has_stale_upstream = True
+            upstream_causes.append(child.rel_path)
+            child_run_note = (
+                f" by run #{child.producing_run.id}" if child.producing_run else ""
+            )
+            upstream_reasons.append(
+                f"input '{child.rel_path}' updated{child_run_note} since run #{run.id} consumed it"
+            )
+
+    root_causes = _dedupe_preserve(upstream_causes)
+    reasons = _dedupe_preserve(upstream_reasons)
+
+    if current_sha is None:
+        status = ArtifactStatus.MISSING
+        reasons.insert(0, f"output file missing on disk (expected from run #{run.id})")
+        if rel_path not in root_causes:
+            root_causes.insert(0, rel_path)
+    elif current_sha != recorded_out.sha256:
+        status = ArtifactStatus.MODIFIED_OUTSIDE
+        reasons.insert(
+            0,
+            f"modified outside whyfile after run #{run.id} "
+            f"({recorded_out.sha256[:10]} -> {current_sha[:10]})",
+        )
+        if rel_path not in root_causes:
+            root_causes.insert(0, rel_path)
+    elif has_stale_upstream:
+        status = ArtifactStatus.STALE
+    else:
+        status = ArtifactStatus.FRESH
+
+    return LineageNode(
+        rel_path=rel_path,
+        status=status,
+        current_sha256=current_sha,
+        current_size_bytes=current_size,
+        recorded_sha256=recorded_out.sha256,
+        recorded_size_bytes=recorded_out.size_bytes,
+        expected_by_consumer_sha256=expected_sha,
+        drifted_from_consumer=drifted,
+        producing_run=run,
+        inputs=children,
+        root_causes=root_causes,
+        reasons=reasons,
+    )
+
+
+def explain(root: Path | str, target_path: Path | str) -> LineageNode:
+    """Build the recursive backward causal lineage tree with live freshness status."""
+    root_path = Path(root).resolve()
+    rel = normalize_rel_path(root_path, target_path)
+    cache = _LiveFileCache(root_path)
+    with ProvenanceDB.open(root_path) as db:
+        return _build_lineage(db, cache, rel)
+
+
+def find_stale(root: Path | str) -> StaleReport:
+    """Inspect every tracked output in the workspace and flag stale/drifted/missing ones."""
+    root_path = Path(root).resolve()
+    cache = _LiveFileCache(root_path)
+
+    with ProvenanceDB.open(root_path) as db:
+        known_outputs = db.get_all_known_outputs()
+        stale_items: list[StaleArtifact] = []
+        fresh_count = 0
+
+        for rel_path, run, recorded_out in known_outputs:
+            node = _build_lineage(db, cache, rel_path)
+            if node.status == ArtifactStatus.FRESH:
+                fresh_count += 1
+            else:
+                stale_items.append(
+                    StaleArtifact(
+                        rel_path=rel_path,
+                        status=node.status,
+                        producing_run=run,
+                        recorded_sha256=recorded_out.sha256,
+                        current_sha256=node.current_sha256,
+                        root_causes=tuple(node.root_causes),
+                        reasons=tuple(node.reasons),
+                    )
+                )
+
+    return StaleReport(
+        total_tracked_outputs=len(known_outputs),
+        fresh_count=fresh_count,
+        stale_items=tuple(stale_items),
+    )
+
+
+def impact(root: Path | str, source_path: Path | str) -> ImpactReport:
+    """Forward provenance query: find every artifact transitively depending on `source_path`."""
+    root_path = Path(root).resolve()
+    rel = normalize_rel_path(root_path, source_path)
+    cache = _LiveFileCache(root_path)
+
+    with ProvenanceDB.open(root_path) as db:
+        source_node = _build_lineage(db, cache, rel)
+        known_outputs = db.get_all_known_outputs()
+
+        # Build active forward adjacency: input_path -> list[(output_path, producing_run)]
+        forward: dict[str, list[tuple[str, RunRecord]]] = {}
+        run_inputs_cache: dict[int, list[ArtifactRecord]] = {}
+
+        for out_path, run, _art in known_outputs:
+            if run.id not in run_inputs_cache:
+                run_inputs_cache[run.id] = db.get_run_inputs(run.id)
+            for inp in run_inputs_cache[run.id]:
+                forward.setdefault(inp.rel_path, []).append((out_path, run))
+
+        # BFS from source_path
+        visited_depth: dict[str, int] = {rel: 0}
+        queue: deque[str] = deque([rel])
+        discovered: list[tuple[int, str, RunRecord, str]] = []
+        affected_runs_map: dict[int, RunRecord] = {}
+
+        while queue:
+            curr = queue.popleft()
+            curr_depth = visited_depth[curr]
+            for out_path, run in sorted(forward.get(curr, ()), key=lambda pair: pair[0]):
+                affected_runs_map[run.id] = run
+                if out_path not in visited_depth:
+                    visited_depth[out_path] = curr_depth + 1
+                    discovered.append((curr_depth + 1, out_path, run, curr))
+                    queue.append(out_path)
+
+        direct: list[ImpactEntry] = []
+        transitive: list[ImpactEntry] = []
+        for depth, out_path, run, via_path in sorted(discovered, key=lambda x: (x[0], x[1])):
+            dep_node = _build_lineage(db, cache, out_path)
+            entry = ImpactEntry(
+                rel_path=out_path,
+                depth=depth,
+                status=dep_node.status,
+                producing_run=run,
+                via_path=via_path,
+            )
+            if depth == 1:
+                direct.append(entry)
+            else:
+                transitive.append(entry)
+
+    affected_runs = tuple(sorted(affected_runs_map.values(), key=lambda r: r.id))
+    return ImpactReport(
+        source_path=rel,
+        source_status=source_node.status,
+        direct_dependents=tuple(direct),
+        transitive_dependents=tuple(transitive),
+        affected_runs=affected_runs,
+    )
+
+
+def plan_replay(root: Path | str, target_path: Path | str) -> ReplayPlan:
+    """Topologically order the minimal upstream chain of runs needed to reproduce `target_path`."""
+    root_path = Path(root).resolve()
+    rel = normalize_rel_path(root_path, target_path)
+
+    with ProvenanceDB.open(root_path) as db:
+        runs_by_id: dict[int, RunRecord] = {}
+        run_inputs_by_id: dict[int, list[ArtifactRecord]] = {}
+        run_outputs_by_id: dict[int, list[ArtifactRecord]] = {}
+        deps: dict[int, set[int]] = {}  # run_id -> set of upstream run_ids that must run first
+
+        visited_paths: set[str] = set()
+
+        def _collect(path: str) -> int | None:
+            producing = db.get_latest_producing_run(path)
+            if producing is None:
+                return None
+            run, _art = producing
+            if path in visited_paths:
+                return run.id
+            visited_paths.add(path)
+
+            if run.id not in runs_by_id:
+                runs_by_id[run.id] = run
+                run_inputs_by_id[run.id] = db.get_run_inputs(run.id)
+                run_outputs_by_id[run.id] = db.get_run_outputs(run.id)
+                deps.setdefault(run.id, set())
+
+                for inp in run_inputs_by_id[run.id]:
+                    upstream_id = _collect(inp.rel_path)
+                    if upstream_id is not None and upstream_id != run.id:
+                        deps[run.id].add(upstream_id)
+            return run.id
+
+        _collect(rel)
+
+    if not runs_by_id:
+        return ReplayPlan(target_path=rel, steps=())
+
+    # Kahn's topological sort breaking ties deterministically by original run.id ascending
+    in_degree: dict[int, int] = {rid: len(deps.get(rid, set())) for rid in runs_by_id}
+    dependents_map: dict[int, list[int]] = {rid: [] for rid in runs_by_id}
+    for rid, upstream_ids in deps.items():
+        for up_id in upstream_ids:
+            dependents_map[up_id].append(rid)
+
+    heap: list[int] = [rid for rid, deg in in_degree.items() if deg == 0]
+    heapq.heapify(heap)
+    ordered_ids: list[int] = []
+
+    while heap:
+        rid = heapq.heappop(heap)
+        ordered_ids.append(rid)
+        for downstream_id in dependents_map[rid]:
+            in_degree[downstream_id] -= 1
+            if in_degree[downstream_id] == 0:
+                heapq.heappush(heap, downstream_id)
+
+    # Fallback if a historical cycle existed: append any remaining runs by original id
+    if len(ordered_ids) < len(runs_by_id):
+        remaining = sorted(rid for rid in runs_by_id if rid not in ordered_ids)
+        ordered_ids.extend(remaining)
+
+    steps: list[ReplayStep] = []
+    for idx, rid in enumerate(ordered_ids, start=1):
+        steps.append(
+            ReplayStep(
+                order=idx,
+                run=runs_by_id[rid],
+                input_paths=tuple(a.rel_path for a in run_inputs_by_id[rid]),
+                expected_outputs=tuple(run_outputs_by_id[rid]),
+            )
+        )
+
+    return ReplayPlan(target_path=rel, steps=tuple(steps))
+
+
+def execute_replay(
+    root: Path | str,
+    target_path: Path | str,
+    *,
+    dry_run: bool = False,
+    capture_output: bool = False,
+) -> ReplayResult:
+    """Replay upstream runs in topological order and verify output SHA-256 determinism."""
+    root_path = Path(root).resolve()
+    plan = plan_replay(root_path, target_path)
+
+    if dry_run or not plan.steps:
+        return ReplayResult(
+            plan=plan,
+            dry_run=dry_run,
+            succeeded=True,
+            step_results=(),
+            target_verification=None,
+        )
+
+    step_results: list[ReplayStepResult] = []
+    succeeded = True
+    target_verification: OutputVerification | None = None
+
+    for step in plan.steps:
+        run = step.run
+        exec_cwd = (root_path / run.cwd).resolve()
+        cmd: str | tuple[str, ...] = (
+            run.command_argv
+            if (run.command_argv is not None and not run.shell)
+            else run.command
+        )
+        existing_inputs = [p for p in step.input_paths if (root_path / p).is_file()]
+        expected_out_paths = [o.rel_path for o in step.expected_outputs]
+
+        tracked = run_tracked(
+            cmd,
+            root_path,
+            cwd=exec_cwd,
+            explicit_inputs=existing_inputs,
+            explicit_outputs=expected_out_paths,
+            capture_output=capture_output,
+        )
+
+        verifications: list[OutputVerification] = []
+        for expected_art in step.expected_outputs:
+            live = fingerprint_file(root_path, root_path / expected_art.rel_path)
+            replayed_sha = live.sha256 if live is not None else None
+            verif = OutputVerification(
+                rel_path=expected_art.rel_path,
+                historical_sha256=expected_art.sha256,
+                replayed_sha256=replayed_sha,
+                deterministic=(replayed_sha == expected_art.sha256),
+            )
+            verifications.append(verif)
+            if expected_art.rel_path == plan.target_path:
+                target_verification = verif
+
+        step_results.append(
+            ReplayStepResult(
+                step=step,
+                new_run_id=tracked.run.id,
+                exit_code=tracked.exit_code,
+                verifications=tuple(verifications),
+            )
+        )
+
+        if tracked.exit_code != 0:
+            succeeded = False
+            break
+
+    return ReplayResult(
+        plan=plan,
+        dry_run=False,
+        succeeded=succeeded,
+        step_results=tuple(step_results),
+        target_verification=target_verification,
+    )
